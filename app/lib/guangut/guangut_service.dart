@@ -113,16 +113,40 @@ class GuangutService extends Notifier<GuangutState> {
     }
   }
 
-  Future<void> updateSettings(GuangutSettings updated) async {
-    final portChanged = updated.bridgePort != state.settings.bridgePort;
-    final watchChanged =
-        updated.watchFolderEnabled != state.settings.watchFolderEnabled ||
-        updated.watchFolderPath != state.settings.watchFolderPath;
-    final titleChanged = updated.appDisplayName != state.settings.appDisplayName;
+  /// Strips accidental `http://`, `https://`, paths, and `:port` suffixes if pasted.
+  static String? _sanitizeHost(String? raw) {
+    if (raw == null) return null;
+    var s = raw.trim();
+    if (s.isEmpty) return null;
+    if (s.startsWith('http://') || s.startsWith('https://')) {
+      final parsed = Uri.tryParse(s);
+      if (parsed != null && parsed.host.isNotEmpty) {
+        return parsed.host;
+      }
+    }
+    if (s.contains('/')) {
+      s = s.split('/').first;
+    }
+    if (s.contains(':') && !s.startsWith('[')) {
+      s = s.split(':').first;
+    }
+    return s.trim().isEmpty ? null : s.trim();
+  }
 
-    state = state.copyWith(settings: updated);
+  Future<void> updateSettings(GuangutSettings updated) async {
+    final cleanedIp = _sanitizeHost(updated.manualTargetIp);
+    final sanitized = cleanedIp == null
+        ? updated.copyWith(clearManualTargetIp: true)
+        : updated.copyWith(manualTargetIp: cleanedIp);
+    final portChanged = sanitized.bridgePort != state.settings.bridgePort;
+    final watchChanged =
+        sanitized.watchFolderEnabled != state.settings.watchFolderEnabled ||
+        sanitized.watchFolderPath != state.settings.watchFolderPath;
+    final titleChanged = sanitized.appDisplayName != state.settings.appDisplayName;
+
+    state = state.copyWith(settings: sanitized);
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_prefsSettingsKey, updated.encode());
+    await prefs.setString(_prefsSettingsKey, sanitized.encode());
 
     if (titleChanged && checkPlatformIsDesktop()) {
       try {
@@ -291,7 +315,7 @@ class GuangutService extends Notifier<GuangutState> {
     final favorites = _ref.read(favoritesProvider);
     final favFingerprints = favorites.map((f) => f.fingerprint).toSet();
 
-    final manualIp = state.settings.manualTargetIp?.trim();
+    final manualIp = _sanitizeHost(state.settings.manualTargetIp);
     if (manualIp != null && manualIp.isNotEmpty) {
       return [(ip: manualIp, alias: 'Paired ($manualIp)')];
     }
@@ -685,6 +709,14 @@ class GuangutService extends Notifier<GuangutState> {
       if (!dir.existsSync()) await dir.create(recursive: true);
       return dir;
     }
+    if (targetKind != 'watch') {
+      final customDest = _ref.read(settingsProvider).destination;
+      if (customDest != null && customDest.isNotEmpty) {
+        final dir = Directory(customDest);
+        if (!dir.existsSync()) await dir.create(recursive: true);
+        return dir;
+      }
+    }
     final downloads = await getDownloadsDirectory() ?? await getApplicationDocumentsDirectory();
     final sub = targetKind == 'watch' ? 'GuangutWatchSync' : 'GuangutTransfers';
     final dir = Directory(p.join(downloads.path, sub));
@@ -709,7 +741,7 @@ class GuangutService extends Notifier<GuangutState> {
     final senderAlias = Uri.decodeComponent(req.headers.value('x-sender-alias') ?? 'Peer');
 
     final partialFile = await _getPartialFile(transferId, targetKind);
-    final raf = await partialFile.open(mode: FileMode.writeOnlyAppend);
+    final raf = await partialFile.open(mode: FileMode.append);
     try {
       await raf.setPosition(offset);
       await for (final bytes in req) {
