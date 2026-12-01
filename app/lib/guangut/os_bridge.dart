@@ -266,6 +266,33 @@ public class GuangutScroll {
     return false;
   }
 
+  static Future<bool> writeImageToClipboard(String pngFilePath) async {
+    try {
+      if (Platform.isMacOS) {
+        final safePath = _escapeAppleScript(pngFilePath);
+        final res = await Process.run('osascript', [
+          '-e',
+          'set the clipboard to (read (POSIX file "$safePath") as «class PNGf»)',
+        ]);
+        return res.exitCode == 0;
+      } else if (Platform.isWindows) {
+        final safePath = _escapePowerShell(pngFilePath);
+        final script = '''
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+\$img = [System.Drawing.Image]::FromFile('$safePath')
+[System.Windows.Forms.Clipboard]::SetImage(\$img)
+\$img.Dispose()
+''';
+        final res = await Process.run('powershell', ['-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-Command', script]);
+        return res.exitCode == 0;
+      }
+    } catch (e) {
+      _logger.warning('Failed to write image to clipboard: $e');
+    }
+    return false;
+  }
+
   static Future<bool> isDeskflowInstalled() async {
     if (Platform.isMacOS) {
       return Directory('/Applications/Deskflow.app').existsSync();

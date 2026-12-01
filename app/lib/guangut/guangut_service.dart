@@ -40,7 +40,9 @@ class GuangutService extends Notifier<GuangutState> {
   final Set<String> _pausedTransferIds = {};
   final HttpClient _httpClient = HttpClient()..connectionTimeout = const Duration(seconds: 4);
 
-  String? _lastClipboardHash;
+  String? _lastTextHash;
+  String? _lastImageHash;
+  DateTime _suppressPollUntil = DateTime.fromMillisecondsSinceEpoch(0);
   Rect? _savedWindowBounds;
   bool _initialized = false;
 
@@ -407,13 +409,19 @@ class GuangutService extends Notifier<GuangutState> {
   }
 
   Future<void> _pollLocalClipboard() async {
+    if (DateTime.now().isBefore(_suppressPollUntil)) return;
     try {
       if (state.settings.clipboardSyncImages) {
         final imgBytes = await Pasteboard.image;
         if (imgBytes != null && imgBytes.isNotEmpty && imgBytes.length < 8 * 1024 * 1024) {
           final hash = sha256.convert(imgBytes).toString();
-          if (hash != _lastClipboardHash) {
-            _lastClipboardHash = hash;
+          if (hash != _lastImageHash) {
+            _lastImageHash = hash;
+            // Also record current text hash so stale text is never echoed alongside an image
+            final clip = await Clipboard.getData(Clipboard.kTextPlain);
+            if (clip?.text != null && clip!.text!.trim().isNotEmpty) {
+              _lastTextHash = sha256.convert(utf8.encode(clip.text!)).toString();
+            }
             final b64 = base64Encode(imgBytes);
             await _recordAndBroadcastClipboard(
               type: ClipboardItemType.image,
@@ -422,6 +430,8 @@ class GuangutService extends Notifier<GuangutState> {
             );
             return;
           }
+          // Clipboard currently holds the same image we already synced; do not fall through to stale text
+          return;
         }
       }
 
@@ -429,8 +439,8 @@ class GuangutService extends Notifier<GuangutState> {
       final text = clip?.text;
       if (text != null && text.trim().isNotEmpty) {
         final hash = sha256.convert(utf8.encode(text)).toString();
-        if (hash != _lastClipboardHash) {
-          _lastClipboardHash = hash;
+        if (hash != _lastTextHash) {
+          _lastTextHash = hash;
           await _recordAndBroadcastClipboard(
             type: ClipboardItemType.text,
             text: text,
@@ -443,7 +453,9 @@ class GuangutService extends Notifier<GuangutState> {
   }
 
   Future<int> pushCurrentClipboardNow() async {
-    _lastClipboardHash = null;
+    _lastTextHash = null;
+    _lastImageHash = null;
+    _suppressPollUntil = DateTime.fromMillisecondsSinceEpoch(0);
     await _pollLocalClipboard();
     final targets = resolveTargets(favoritesOnly: state.settings.clipboardSyncFavoritesOnly);
     state = state.copyWith(lastStatus: 'Pushed clipboard to ${targets.length} device(s)');
@@ -485,15 +497,31 @@ class GuangutService extends Notifier<GuangutState> {
     final imageBase64 = data['imageBase64'] as String?;
     final senderAlias = data['senderAlias'] as String? ?? 'Peer';
 
+    // Suppress local polling briefly while writing incoming clipboard data to prevent echo loops
+    _suppressPollUntil = DateTime.now().add(const Duration(milliseconds: 2500));
+
     if (typeStr == 'image' && imageBase64 != null && state.settings.clipboardSyncImages) {
       final bytes = base64Decode(imageBase64);
-      _lastClipboardHash = sha256.convert(bytes).toString();
-      // Save to temp PNG and notify/write if supported
+      _lastImageHash = sha256.convert(bytes).toString();
       final tempDir = await getTemporaryDirectory();
       final imgFile = File(p.join(tempDir.path, 'guangut_clip_${DateTime.now().millisecondsSinceEpoch}.png'));
       await imgFile.writeAsBytes(bytes);
+      final wroteNative = await GuangutOsBridge.writeImageToClipboard(imgFile.path);
+      if (!wroteNative) {
+        try {
+          await Pasteboard.writeFiles([imgFile.path]);
+        } catch (_) {}
+      }
+      // Snapshot the current image & text hashes AFTER writing so the OS-reencoded bitmap is never echoed back
       try {
-        await Pasteboard.writeFiles([imgFile.path]);
+        final postImg = await Pasteboard.image;
+        if (postImg != null && postImg.isNotEmpty) {
+          _lastImageHash = sha256.convert(postImg).toString();
+        }
+        final postClip = await Clipboard.getData(Clipboard.kTextPlain);
+        if (postClip?.text != null && postClip!.text!.trim().isNotEmpty) {
+          _lastTextHash = sha256.convert(utf8.encode(postClip.text!)).toString();
+        }
       } catch (_) {}
       await _addClipboardHistory(
         ClipboardHistoryItem(
@@ -507,7 +535,7 @@ class GuangutService extends Notifier<GuangutState> {
       );
       state = state.copyWith(lastStatus: 'Synced image clipboard from $senderAlias');
     } else if (text.isNotEmpty) {
-      _lastClipboardHash = sha256.convert(utf8.encode(text)).toString();
+      _lastTextHash = sha256.convert(utf8.encode(text)).toString();
       await Clipboard.setData(ClipboardData(text: text));
       await _addClipboardHistory(
         ClipboardHistoryItem(
@@ -552,7 +580,7 @@ class GuangutService extends Notifier<GuangutState> {
 
   Future<void> copyHistoryItemToLocal(ClipboardHistoryItem item) async {
     if (item.type == ClipboardItemType.text) {
-      _lastClipboardHash = sha256.convert(utf8.encode(item.text)).toString();
+      _lastTextHash = sha256.convert(utf8.encode(item.text)).toString();
       await Clipboard.setData(ClipboardData(text: item.text));
       state = state.copyWith(lastStatus: 'Copied to local clipboard');
     }
