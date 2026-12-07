@@ -32,6 +32,7 @@ class _GuangutHubPageState extends State<GuangutHubPage> with SingleTickerProvid
   final _portController = TextEditingController();
 
   bool _controllersSeeded = false;
+  bool _scanning = false;
   DateTime _lastKvmMove = DateTime.fromMillisecondsSinceEpoch(0);
   double _accumDx = 0;
   double _accumDy = 0;
@@ -153,11 +154,12 @@ class _GuangutHubPageState extends State<GuangutHubPage> with SingleTickerProvid
                             ),
                       ],
                       onChanged: (fp) {
+                        _manualIpController.clear();
                         unawaited(
                           service.updateSettings(
                             fp == null
-                                ? state.settings.copyWith(clearDefaultTargetFingerprint: true)
-                                : state.settings.copyWith(defaultTargetFingerprint: fp),
+                                ? state.settings.copyWith(clearDefaultTargetFingerprint: true, clearManualTargetIp: true)
+                                : state.settings.copyWith(defaultTargetFingerprint: fp, clearManualTargetIp: true),
                           ),
                         );
                       },
@@ -182,23 +184,64 @@ class _GuangutHubPageState extends State<GuangutHubPage> with SingleTickerProvid
                       ),
                     ),
                     OutlinedButton.icon(
-                      onPressed: () async {
-                        final ip = _manualIpController.text.trim();
-                        await service.updateSettings(
-                          ip.isEmpty
-                              ? state.settings.copyWith(clearManualTargetIp: true)
-                              : state.settings.copyWith(manualTargetIp: ip),
-                        );
-                        final resolved = service.resolveTargets(singlePreferred: true);
-                        if (resolved.isEmpty) {
-                          _toast('No target IP available to ping');
-                          return;
-                        }
-                        final reply = await service.pingPeer(resolved.first.ip);
-                        _toast(reply != null ? 'Connected to $reply!' : 'Could not reach ${resolved.first.ip}:${state.settings.bridgePort}');
-                      },
+                      onPressed: _scanning
+                          ? null
+                          : () async {
+                              final ip = _manualIpController.text.trim();
+                              await service.updateSettings(
+                                ip.isEmpty
+                                    ? state.settings.copyWith(clearManualTargetIp: true)
+                                    : state.settings.copyWith(manualTargetIp: ip),
+                              );
+                              final resolved = service.resolveTargets(singlePreferred: true);
+                              if (resolved.isNotEmpty) {
+                                final res = await service.pingPeerDetailed(resolved.first.ip);
+                                if (res.ok) {
+                                  _toast(res.message);
+                                  return;
+                                }
+                                // If blocked by macOS Local Network permission, show exact instructions immediately
+                                if (res.message.contains('macOS blocked') || res.message.contains('Shared Secret')) {
+                                  _toast(res.message);
+                                  return;
+                                }
+                              }
+                              // Fallback: auto-scan LAN in case DHCP changed the peer's IP
+                              setState(() => _scanning = true);
+                              final found = await service.autoFindAndConnectPeer();
+                              if (mounted) setState(() => _scanning = false);
+                              if (found != null && found.ok) {
+                                _manualIpController.text = found.ip;
+                                _toast('Auto-reconnected: ${found.message}');
+                              } else {
+                                _toast(
+                                  resolved.isEmpty
+                                      ? 'No Guangut peer found on LAN port ${state.settings.bridgePort}'
+                                      : 'Could not reach ${resolved.first.ip}:${state.settings.bridgePort} (and none found on LAN)',
+                                );
+                              }
+                            },
                       icon: const Icon(Icons.wifi_tethering, size: 16),
                       label: const Text('Test Link'),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: _scanning
+                          ? null
+                          : () async {
+                              setState(() => _scanning = true);
+                              final found = await service.autoFindAndConnectPeer();
+                              if (mounted) setState(() => _scanning = false);
+                              if (found != null && found.ok) {
+                                _manualIpController.text = found.ip;
+                                _toast(found.message);
+                              } else {
+                                _toast('No Guangut peer found on LAN port ${state.settings.bridgePort}');
+                              }
+                            },
+                      icon: _scanning
+                          ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.radar, size: 16),
+                      label: Text(_scanning ? 'Scanning...' : 'Auto-Find'),
                     ),
                   ],
                 ),

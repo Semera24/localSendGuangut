@@ -96,6 +96,23 @@ class GuangutService extends Notifier<GuangutState> {
     await startBridgeServer();
     _startClipboardWatcher();
     _restartWatchFolder();
+    unawaited(_autoRefreshStaleTarget());
+  }
+
+  Future<void> _autoRefreshStaleTarget() async {
+    final targets = resolveTargets(singlePreferred: true);
+    if (targets.isNotEmpty) {
+      final res = await pingPeerDetailed(targets.first.ip);
+      if (res.ok) {
+        state = state.copyWith(lastStatus: 'Connected to ${res.alias} (${res.ip})');
+        return;
+      }
+    }
+    // Current target is missing or stale (e.g. DHCP IP changed) — try quick auto-find
+    final found = await autoFindAndConnectPeer(quietIfNotFound: true);
+    if (found != null && found.ok) {
+      state = state.copyWith(lastStatus: 'Auto-connected to ${found.alias} (${found.ip})');
+    }
   }
 
   Future<List<String>> _collectLocalIps() async {
@@ -309,25 +326,29 @@ class GuangutService extends Notifier<GuangutState> {
 
   /// Resolves the primary target IP(s) for Guangut sync actions.
   /// Priority:
-  /// 1. Explicit manualTargetIp (if set)
-  /// 2. Selected defaultTargetFingerprint (matched in nearbyDevices or favorites)
-  /// 3. All nearby devices (filtered by favorites if [favoritesOnly] is true)
+  /// 1. Selected defaultTargetFingerprint matched in live nearbyDevices
+  /// 2. Explicit manualTargetIp (if set)
+  /// 3. Selected defaultTargetFingerprint matched in favorites
+  /// 4. All nearby devices (filtered by favorites if [favoritesOnly] is true)
   List<({String ip, String alias})> resolveTargets({bool singlePreferred = false, bool favoritesOnly = false}) {
     final nearby = _ref.read(nearbyDevicesProvider).devices;
     final favorites = _ref.read(favoritesProvider);
     final favFingerprints = favorites.map((f) => f.fingerprint).toSet();
+
+    final preferredFp = state.settings.defaultTargetFingerprint;
+    if (preferredFp != null) {
+      final dev = nearby[preferredFp];
+      if (dev?.ip != null && dev!.ip!.isNotEmpty) {
+        return [(ip: dev.ip!, alias: dev.alias)];
+      }
+    }
 
     final manualIp = _sanitizeHost(state.settings.manualTargetIp);
     if (manualIp != null && manualIp.isNotEmpty) {
       return [(ip: manualIp, alias: 'Paired ($manualIp)')];
     }
 
-    final preferredFp = state.settings.defaultTargetFingerprint;
     if (preferredFp != null) {
-      final dev = nearby[preferredFp];
-      if (dev?.ip != null) {
-        return [(ip: dev!.ip!, alias: dev.alias)];
-      }
       for (final fav in favorites) {
         if (fav.fingerprint == preferredFp && fav.ip.isNotEmpty) {
           return [(ip: fav.ip, alias: fav.alias)];
@@ -376,17 +397,151 @@ class GuangutService extends Notifier<GuangutState> {
   }
 
   Future<String?> pingPeer(String ip) async {
+    final res = await pingPeerDetailed(ip);
+    return res.ok ? '${res.alias} (${res.platform})' : null;
+  }
+
+  Future<({bool ok, String? alias, String? platform, String ip, String message})> pingPeerDetailed(
+    String ip, {
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
+    final cleanIp = _sanitizeHost(ip) ?? ip.trim();
     try {
-      final uri = Uri.http('$ip:${state.settings.bridgePort}', '/guangut/ping');
-      final req = await _httpClient.getUrl(uri);
+      final uri = Uri.http('$cleanIp:${state.settings.bridgePort}', '/guangut/ping');
+      final req = await _httpClient.getUrl(uri).timeout(timeout);
       req.headers.set('x-guangut-secret', state.settings.sharedSecret);
-      final res = await req.close().timeout(const Duration(seconds: 4));
+      final res = await req.close().timeout(timeout);
       if (res.statusCode == 200) {
         final body = await utf8.decoder.bind(res).join();
         final data = jsonDecode(body) as Map<String, dynamic>;
-        return '${data['alias']} (${data['platform']})';
+        final alias = data['alias'] as String? ?? cleanIp;
+        final platform = data['platform'] as String? ?? 'unknown';
+        return (
+          ok: true,
+          alias: alias,
+          platform: platform,
+          ip: cleanIp,
+          message: 'Connected to $alias ($platform) at $cleanIp!',
+        );
       }
-    } catch (_) {}
+      await res.drain<void>();
+      if (res.statusCode == HttpStatus.unauthorized) {
+        return (
+          ok: false,
+          alias: null,
+          platform: null,
+          ip: cleanIp,
+          message: 'Shared Secret mismatch with $cleanIp (HTTP 401). Check Alerts & Config.',
+        );
+      }
+      return (
+        ok: false,
+        alias: null,
+        platform: null,
+        ip: cleanIp,
+        message: 'Peer $cleanIp returned HTTP ${res.statusCode}',
+      );
+    } on TimeoutException {
+      return (
+        ok: false,
+        alias: null,
+        platform: null,
+        ip: cleanIp,
+        message: 'Timed out reaching $cleanIp:${state.settings.bridgePort} (IP may have changed or firewall blocked).',
+      );
+    } on SocketException catch (e) {
+      final msg = e.message.toLowerCase();
+      final isPerm = msg.contains('operation not permitted') || e.osError?.errorCode == 1;
+      return (
+        ok: false,
+        alias: null,
+        platform: null,
+        ip: cleanIp,
+        message: isPerm
+            ? 'macOS blocked Local Network access! Enable LocalSend Guangut in System Settings → Privacy & Security → Local Network.'
+            : 'Could not reach $cleanIp:${state.settings.bridgePort} (${e.message}).',
+      );
+    } catch (e) {
+      return (
+        ok: false,
+        alias: null,
+        platform: null,
+        ip: cleanIp,
+        message: 'Could not reach $cleanIp:${state.settings.bridgePort}: $e',
+      );
+    }
+  }
+
+  /// Scans nearby discovered devices first, then probes the local /24 subnet(s)
+  /// on `bridgePort` to automatically find a Guangut peer even when DHCP changed its IP
+  /// or UDP multicast discovery is blocked.
+  Future<({bool ok, String? alias, String? platform, String ip, String message})?> autoFindAndConnectPeer({
+    bool quietIfNotFound = false,
+  }) async {
+    if (!quietIfNotFound) {
+      state = state.copyWith(lastStatus: 'Scanning LAN for Guangut peer...');
+    }
+
+    final ips = await _collectLocalIps();
+    state = state.copyWith(localIps: ips);
+    final ownIps = ips.toSet();
+
+    // 1. Try known nearby & favorite IPs first
+    final candidateIps = <String>{};
+    for (final dev in _ref.read(nearbyDevicesProvider).devices.values) {
+      if (dev.ip != null && dev.ip!.isNotEmpty && !ownIps.contains(dev.ip)) {
+        candidateIps.add(dev.ip!);
+      }
+    }
+    for (final fav in _ref.read(favoritesProvider)) {
+      if (fav.ip.isNotEmpty && !ownIps.contains(fav.ip)) {
+        candidateIps.add(fav.ip);
+      }
+    }
+
+    for (final ip in candidateIps) {
+      final res = await pingPeerDetailed(ip, timeout: const Duration(milliseconds: 900));
+      if (res.ok) {
+        await updateSettings(state.settings.copyWith(manualTargetIp: res.ip));
+        state = state.copyWith(lastStatus: res.message);
+        return res;
+      }
+    }
+
+    // 2. Fast parallel /24 subnet probe on bridgePort
+    final subnetIps = <String>[];
+    final seenSubnets = <String>{};
+    for (final localIp in ips) {
+      final parts = localIp.split('.');
+      if (parts.length != 4) continue;
+      final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+      if (!seenSubnets.add(prefix)) continue;
+      for (int host = 1; host <= 254; host++) {
+        final candidate = '$prefix.$host';
+        if (!ownIps.contains(candidate) && !candidateIps.contains(candidate)) {
+          subnetIps.add(candidate);
+        }
+      }
+    }
+
+    const batchSize = 32;
+    for (int i = 0; i < subnetIps.length; i += batchSize) {
+      final batch = subnetIps.sublist(i, (i + batchSize).clamp(0, subnetIps.length));
+      final results = await Future.wait(
+        batch.map((ip) => pingPeerDetailed(ip, timeout: const Duration(milliseconds: 450))),
+      );
+      for (final res in results) {
+        if (res.ok) {
+          await updateSettings(state.settings.copyWith(manualTargetIp: res.ip));
+          state = state.copyWith(lastStatus: res.message);
+          return res;
+        }
+      }
+    }
+
+    if (!quietIfNotFound) {
+      state = state.copyWith(lastStatus: 'No Guangut peer found on LAN port ${state.settings.bridgePort}');
+    }
     return null;
   }
 
