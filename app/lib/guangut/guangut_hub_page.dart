@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:localsend_app/guangut/guangut_models.dart';
 import 'package:localsend_app/guangut/guangut_service.dart';
@@ -502,12 +503,15 @@ class _GuangutHubPageState extends State<GuangutHubPage> with SingleTickerProvid
                     ),
                     FilledButton.icon(
                       onPressed: () async {
-                        final res = await FilePicker.pickFiles(allowMultiple: true);
-                        if (res == null) return;
-                        for (final f in res.files) {
-                          if (f.path != null) {
-                            await service.sendFileResumable(f.path!);
+                        try {
+                          final files = await openFiles();
+                          if (files.isEmpty) return;
+                          _toast('Starting transfer of ${files.length} file(s)...');
+                          for (final f in files) {
+                            await service.sendFileResumable(f.path);
                           }
+                        } catch (e) {
+                          _toast('Could not open file picker: $e');
                         }
                       },
                       icon: const Icon(Icons.upload_file),

@@ -965,9 +965,18 @@ class GuangutService extends Notifier<GuangutState> {
 
   Future<void> sendFileResumable(String filePath, {String targetKind = 'transfer'}) async {
     final file = File(filePath);
-    if (!file.existsSync()) return;
+    if (!file.existsSync()) {
+      state = state.copyWith(lastStatus: 'File not found: $filePath');
+      return;
+    }
 
-    final targets = resolveTargets(singlePreferred: true);
+    var targets = resolveTargets(singlePreferred: true);
+    if (targets.isEmpty) {
+      final found = await autoFindAndConnectPeer(quietIfNotFound: true);
+      if (found != null && found.ok) {
+        targets = [(ip: found.ip, alias: found.alias ?? found.ip)];
+      }
+    }
     if (targets.isEmpty) {
       state = state.copyWith(lastStatus: 'No target device selected/found for transfer');
       return;
